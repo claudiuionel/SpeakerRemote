@@ -1,0 +1,202 @@
+package com.example.speakerremote
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+
+private val Scheme = darkColorScheme(
+    primary = Color(0xFF7FD6C2), onPrimary = Color(0xFF00382E),
+    secondaryContainer = Color(0xFF254A43), onSecondaryContainer = Color(0xFFCDEFE6),
+    background = Color(0xFF0F1415), surface = Color(0xFF0F1415),
+    surfaceVariant = Color(0xFF1B2325), onSurface = Color(0xFFE2E8E6)
+)
+
+class MainActivity : ComponentActivity() {
+    private val vm: MainViewModel by viewModels()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MaterialTheme(colorScheme = Scheme) { RemoteScreen(vm) } }
+    }
+}
+
+private fun iconFor(id: String, label: String): ImageVector {
+    val t = (id + " " + label).lowercase()
+    return when {
+        "bluetooth" in t -> Icons.Default.Bluetooth
+        "spotify" in t -> Icons.Default.MusicNote
+        "radio" in t || "dab" in t || "fm" in t -> Icons.Default.Radio
+        "dlna" in t || "music player" in t || "cast" in t || "upnp" in t -> Icons.Default.Cast
+        "aux" in t -> Icons.Default.Cable
+        else -> Icons.Default.Speaker
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RemoteScreen(vm: MainViewModel) {
+    val s by vm.ui.collectAsStateWithLifecycle()
+    var showSettings by remember { mutableStateOf(false) }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(Unit) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) { vm.refresh(); delay(3000) }
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(10.dp).clip(CircleShape)
+                                .background(if (s.connected) Color(0xFF7FD6C2) else Color(0xFFE5776B))
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(s.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                if (s.connected) (if (s.power) "On" else "Standby") else "Not connected",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = vm::togglePower) {
+                        Icon(
+                            Icons.Default.PowerSettingsNew, "Power",
+                            tint = if (s.power) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier.padding(pad).padding(horizontal = 16.dp).fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            if (!s.connected) {
+                Text(
+                    (s.error ?: "Looking for the speaker") + ". Check the IP and PIN in Settings.",
+                    color = Color(0xFFE5776B), style = MaterialTheme.typography.bodyMedium
+                )
+            }
+
+            Text("Source", style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(s.modes) { m ->
+                    FilterChip(
+                        selected = m.key == s.mode,
+                        onClick = { vm.setMode(m.key) },
+                        label = { Text(m.label.ifBlank { m.id }) },
+                        leadingIcon = { Icon(iconFor(m.id, m.label), null, Modifier.size(18.dp)) }
+                    )
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        s.title.ifBlank { "Nothing playing" },
+                        style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                    if (s.artist.isNotBlank()) Text(s.artist, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        IconButton(onClick = { vm.control(4) }) { Icon(Icons.Default.SkipPrevious, "Previous", Modifier.size(32.dp)) }
+                        FilledIconButton(onClick = { vm.control(if (s.playing) 2 else 1) }, modifier = Modifier.size(64.dp)) {
+                            Icon(if (s.playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Play or pause", Modifier.size(36.dp))
+                        }
+                        IconButton(onClick = { vm.control(3) }) { Icon(Icons.Default.SkipNext, "Next", Modifier.size(32.dp)) }
+                    }
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = vm::toggleMute) {
+                        Icon(if (s.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, "Mute")
+                    }
+                    Slider(
+                        value = s.volume.toFloat(),
+                        onValueChange = { vm.setVolume(it.toInt()) },
+                        valueRange = 0f..s.maxVolume.toFloat().coerceAtLeast(1f),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("${s.volume}", Modifier.width(36.dp), style = MaterialTheme.typography.titleMedium)
+                }
+            }
+
+            if (s.eqs.isNotEmpty()) {
+                Text("Equalizer", style = MaterialTheme.typography.titleSmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(s.eqs) { e ->
+                        FilterChip(selected = e.key == s.eq, onClick = { vm.setEq(e.key) }, label = { Text(e.label.ifBlank { e.id }) })
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSettings) SettingsDialog(s, vm) { showSettings = false }
+}
+
+@Composable
+fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
+    var ip by remember(s.ip) { mutableStateOf(s.ip) }
+    var pin by remember(s.pin) { mutableStateOf(s.pin) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Speaker settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)
+                OutlinedTextField(pin, { pin = it }, label = { Text("PIN") }, singleLine = true)
+                OutlinedButton(onClick = vm::scan, enabled = !s.scanning) {
+                    Text(if (s.scanning) "Scanning…" else "Scan network")
+                }
+                s.scanMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.saveSettings(if (s.scanMessage?.startsWith("Found") == true && ip == s.ip) s.ip else ip, pin); onClose() }) {
+                Text("Save")
+            }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } }
+    )
+}
