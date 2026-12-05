@@ -5,6 +5,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -71,7 +75,7 @@ fun RemoteScreen(vm: MainViewModel) {
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { showSettings = true }) {
                         Box(
                             Modifier.size(10.dp).clip(CircleShape)
                                 .background(if (s.connected) Color(0xFF7FD6C2) else Color(0xFFE5776B))
@@ -181,22 +185,39 @@ fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
     var pin by remember(s.pin) { mutableStateOf(s.pin) }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Speaker settings") },
+        title = { Text("Speakers") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)
-                OutlinedTextField(pin, { pin = it }, label = { Text("PIN") }, singleLine = true)
-                OutlinedButton(onClick = vm::scan, enabled = !s.scanning) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                s.known.forEach { f ->
+                    val current = f.ip == s.ip
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (current) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                            .clickable { vm.saveSettings(f.ip, pin); onClose() }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Speaker, null)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(f.name)
+                            Text(f.ip, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                OutlinedButton(onClick = { vm.scan(pin) }, enabled = !s.scanning) {
                     Text(if (s.scanning) "Scanning…" else "Scan network")
                 }
+                if (s.scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
                 s.scanMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                HorizontalDivider()
+                Text("Enter manually", style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)
+                OutlinedTextField(pin, { pin = it }, label = { Text("PIN") }, singleLine = true)
             }
         },
-        confirmButton = {
-            TextButton(onClick = { vm.saveSettings(if (s.scanMessage?.startsWith("Found") == true && ip == s.ip) s.ip else ip, pin); onClose() }) {
-                Text("Save")
-            }
-        },
+        confirmButton = { TextButton(onClick = { vm.saveSettings(ip, pin); onClose() }) { Text("Connect") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } }
     )
 }

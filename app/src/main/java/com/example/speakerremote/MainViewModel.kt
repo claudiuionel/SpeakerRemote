@@ -19,7 +19,8 @@ data class UiState(
     val modes: List<Entry> = emptyList(), val mode: Int = -1,
     val title: String = "", val artist: String = "", val playing: Boolean = false,
     val eqs: List<Entry> = emptyList(), val eq: Int = -1,
-    val scanning: Boolean = false, val scanMessage: String? = null
+    val scanning: Boolean = false, val scanMessage: String? = null,
+    val known: List<Found> = emptyList()
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -36,7 +37,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val (ip, pin) = prefs.settings.first()
             api.configure(ip, pin)
-            _ui.update { it.copy(ip = ip, pin = pin) }
+            val known = prefs.known.first()
+            _ui.update { it.copy(ip = ip, pin = pin, known = known) }
             refresh()
         }
     }
@@ -49,14 +51,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    fun scan() = viewModelScope.launch {
+    fun scan(pin: String) = viewModelScope.launch {
         _ui.update { it.copy(scanning = true, scanMessage = null) }
-        val found = discoverSpeaker(getApplication())
+        val list = try { discoverSpeakers(getApplication(), pin.trim()) } catch (e: Exception) { emptyList() }
+        val merged = (list + _ui.value.known).distinctBy { it.ip }
+        if (list.isNotEmpty()) prefs.saveKnown(merged)
         _ui.update {
             it.copy(
-                scanning = false,
-                ip = found ?: it.ip,
-                scanMessage = if (found != null) "Found speaker at $found" else "No speaker found. Enter the IP manually."
+                scanning = false, known = merged,
+                scanMessage = if (list.isEmpty()) "No speakers found. Enter the IP manually."
+                else "Found ${list.size} speaker(s). Tap one to connect."
             )
         }
     }

@@ -9,9 +9,9 @@ import okhttp3.Request
 import java.io.IOException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
+import java.util.concurrent.TimeUnit
 
 data class Entry(val key: Int, val id: String, val label: String)
 
@@ -20,8 +20,7 @@ class FsApi {
     var pin = "1234"
     private var sid: String? = null
     private val mutex = Mutex()
-
-    // The speaker is a LAN device that may use a self-signed certificate.
+    // The speaker is a LAN device that may redirect to HTTPS with a self-signed certificate.
     private val trustAll = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -71,6 +70,7 @@ class FsApi {
         throw last ?: IOException("Session timed out")
     }
 
+    /** Value text of a GET node, or null when the node is unsupported. */
     suspend fun get(node: String): String? {
         val xml = call("GET/$node")
         if (tag(xml, "status") != "FS_OK") return null
