@@ -20,7 +20,10 @@ data class UiState(
     val title: String = "", val artist: String = "", val playing: Boolean = false,
     val eqs: List<Entry> = emptyList(), val eq: Int = -1,
     val scanning: Boolean = false, val scanMessage: String? = null,
-    val known: List<Found> = emptyList()
+    val known: List<Found> = emptyList(),
+    val album: String = "", val durationMs: Long = 0, val positionMs: Long = 0,
+    val shuffle: Boolean? = null, val repeat: Boolean? = null, val sleepSecs: Int? = null,
+    val presets: List<Entry> = emptyList(), val report: String? = null
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -47,7 +50,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.save(ip, pin)
         api.configure(ip, pin)
         staticLoaded = false
-        _ui.update { it.copy(ip = ip.trim(), pin = pin.trim(), modes = emptyList(), eqs = emptyList()) }
+        _ui.update { it.copy(ip = ip.trim(), pin = pin.trim(), modes = emptyList(), eqs = emptyList(), presets = emptyList()) }
         refresh()
     }
 
@@ -69,17 +72,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val power = api.get("netRemote.sys.power")?.toIntOrNull() == 1
             if (!staticLoaded) loadStatic()
-            var s = _ui.value.copy(connected = true, error = null, power = power)
-            api.get("netRemote.sys.audio.volume")?.toIntOrNull()?.let {
-                if (System.currentTimeMillis() > holdVolumeUntil) s = s.copy(volume = it)
+            val volume = api.get("netRemote.sys.audio.volume")?.toIntOrNull()
+            val muted = api.get("netRemote.sys.audio.mute")
+            val mode = api.get("netRemote.sys.mode")?.toIntOrNull()
+            val title = api.get("netRemote.play.info.name")
+            val artist = api.get("netRemote.play.info.artist")
+            val album = api.get("netRemote.play.info.album")
+            val status = api.get("netRemote.play.status")?.toIntOrNull()
+            val eq = api.get("netRemote.sys.audio.eqPreset")?.toIntOrNull()
+            val duration = api.get("netRemote.play.info.duration")?.toLongOrNull()
+            val position = api.get("netRemote.play.position")?.toLongOrNull()
+            val shuffle = api.get("netRemote.play.shuffle")
+            val repeat = api.get("netRemote.play.repeat")
+            val sleep = api.get("netRemote.sys.sleep")?.toIntOrNull()
+            _ui.update { c ->
+                c.copy(
+                    connected = true, error = null, power = power,
+                    volume = if (volume != null && System.currentTimeMillis() > holdVolumeUntil) volume else c.volume,
+                    muted = muted?.let { it == "1" } ?: c.muted,
+                    mode = mode ?: c.mode,
+                    title = title ?: c.title, artist = artist ?: c.artist, album = album.orEmpty(),
+                    playing = status?.let { it == 2 } ?: c.playing,
+                    eq = eq ?: c.eq,
+                    durationMs = duration ?: 0L, positionMs = position ?: 0L,
+                    shuffle = shuffle?.let { it == "1" }, repeat = repeat?.let { it == "1" },
+                    sleepSecs = sleep
+                )
             }
-            api.get("netRemote.sys.audio.mute")?.let { s = s.copy(muted = it == "1") }
-            api.get("netRemote.sys.mode")?.toIntOrNull()?.let { s = s.copy(mode = it) }
-            api.get("netRemote.play.info.name")?.let { s = s.copy(title = it) }
-            api.get("netRemote.play.info.artist")?.let { s = s.copy(artist = it) }
-            api.get("netRemote.play.status")?.toIntOrNull()?.let { s = s.copy(playing = it == 2) }
-            api.get("netRemote.sys.audio.eqPreset")?.toIntOrNull()?.let { s = s.copy(eq = it) }
-            _ui.value = s
         } catch (e: Exception) {
             _ui.update { it.copy(connected = false, error = e.message ?: "Cannot reach speaker") }
         }
@@ -90,7 +109,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val steps = api.get("netRemote.sys.caps.volumeSteps")?.toIntOrNull() ?: 32
         val modes = api.list("netRemote.sys.caps.validModes", 20)
         val eqs = runCatching { api.list("netRemote.sys.caps.eqPresets", 15) }.getOrDefault(emptyList())
-        _ui.update { it.copy(name = name ?: it.name, maxVolume = steps, modes = modes, eqs = eqs) }
+        val presets = runCatching { api.list("netRemote.nav.presets", 20) }
+            .getOrDefault(emptyList()).filter { it.label.isNotBlank() }
+        _ui.update { it.copy(name = name ?: it.name, maxVolume = steps, modes = modes, eqs = eqs, presets = presets) }
         staticLoaded = true
     }
 
@@ -105,6 +126,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setMode(key: Int) = act { api.set("netRemote.sys.mode", key) }
     fun setEq(key: Int) = act { api.set("netRemote.sys.audio.eqPreset", key) }
     fun control(value: Int) = act { api.set("netRemote.play.control", value) }
+    fun toggleShuffle() = act { api.set("netRemote.play.shuffle", if (_ui.value.shuffle == true) 0 else 1) }
+    fun toggleRepeat() = act { api.set("netRemote.play.repeat", if (_ui.value.repeat == true) 0 else 1) }
+    fun setSleep(secs: Int) = act { api.set("netRemote.sys.sleep", secs) }
+    fun selectPreset(key: Int) = act { api.set("netRemote.nav.action.selectPreset", key) }
+    fun clearReport() { _ui.update { it.copy(report = null) } }
+
+    /** Asks the speaker about a list of features and shows which ones it answers. */
+    fun diagnose() = viewModelScope.launch {
+        val nodes = listOf(
+            "netRemote.sys.info.version", "netRemote.sys.net.wlan.rssi", "netRemote.sys.power",
+            "netRemote.sys.mode", "netRemote.sys.audio.volume", "netRemote.sys.audio.mute",
+            "netRemote.sys.audio.eqPreset", "netRemote.sys.audio.eqCustom.param0",
+            "netRemote.sys.audio.eqCustom.param1", "netRemote.sys.sleep",
+            "netRemote.play.shuffle", "netRemote.play.repeat", "netRemote.play.position",
+            "netRemote.play.info.duration", "netRemote.play.info.album", "netRemote.play.info.graphicUri"
+        )
+        val sb = StringBuilder()
+        try {
+            for (n in nodes) {
+                val v = api.get(n)
+                sb.append(if (v != null) "OK   $n = $v\n" else "--   $n (not supported)\n")
+            }
+        } catch (e: Exception) {
+            sb.append("Error: ${e.message}")
+        }
+        _ui.update { it.copy(report = sb.toString()) }
+    }
 
     /** Updates the UI at once; sends to the speaker only after the slider has been still for 250 ms. */
     fun setVolume(v: Int) {

@@ -89,7 +89,7 @@ class FsApi {
                 val body = m.groupValues[2]
                 fun field(n: String) = Regex("<field name=\"$n\">(.*?)</field>", RegexOption.DOT_MATCHES_ALL)
                     .find(body)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), "")?.let(::unescape)?.trim().orEmpty()
-                Entry(m.groupValues[1].toInt(), field("id"), field("label"))
+                Entry(m.groupValues[1].toInt(), field("id"), field("label").ifBlank { field("name") })
             }.toList()
     }
 

@@ -45,6 +45,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun fmt(ms: Long): String {
+    val t = ms / 1000
+    return "%d:%02d".format(t / 60, t % 60)
+}
+
 private fun iconFor(id: String, label: String): ImageVector {
     val t = (id + " " + label).lowercase()
     return when {
@@ -104,7 +109,7 @@ fun RemoteScreen(vm: MainViewModel) {
         }
     ) { pad ->
         Column(
-            Modifier.padding(pad).padding(horizontal = 16.dp).fillMaxSize(),
+            Modifier.padding(pad).padding(horizontal = 16.dp).fillMaxSize().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (!s.connected) {
@@ -136,13 +141,28 @@ fun RemoteScreen(vm: MainViewModel) {
                         style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis
                     )
                     if (s.artist.isNotBlank()) Text(s.artist, style = MaterialTheme.typography.bodyMedium)
+                    if (s.album.isNotBlank()) Text(s.album, style = MaterialTheme.typography.bodySmall)
+                    if (s.durationMs > 0) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { (s.positionMs.toFloat() / s.durationMs).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("${fmt(s.positionMs)} / ${fmt(s.durationMs)}", style = MaterialTheme.typography.labelSmall)
+                    }
                     Spacer(Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (s.shuffle != null) IconButton(onClick = vm::toggleShuffle) {
+                            Icon(Icons.Default.Shuffle, "Shuffle", tint = if (s.shuffle == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                        }
                         IconButton(onClick = { vm.control(4) }) { Icon(Icons.Default.SkipPrevious, "Previous", Modifier.size(32.dp)) }
                         FilledIconButton(onClick = { vm.control(if (s.playing) 2 else 1) }, modifier = Modifier.size(64.dp)) {
                             Icon(if (s.playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Play or pause", Modifier.size(36.dp))
                         }
                         IconButton(onClick = { vm.control(3) }) { Icon(Icons.Default.SkipNext, "Next", Modifier.size(32.dp)) }
+                        if (s.repeat != null) IconButton(onClick = vm::toggleRepeat) {
+                            Icon(Icons.Default.Repeat, "Repeat", tint = if (s.repeat == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                        }
                     }
                 }
             }
@@ -165,6 +185,15 @@ fun RemoteScreen(vm: MainViewModel) {
                 }
             }
 
+            if (s.presets.isNotEmpty()) {
+                Text("Presets", style = MaterialTheme.typography.titleSmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(s.presets) { p ->
+                        AssistChip(onClick = { vm.selectPreset(p.key) }, label = { Text(p.label) })
+                    }
+                }
+            }
+
             if (s.eqs.isNotEmpty()) {
                 Text("Equalizer", style = MaterialTheme.typography.titleSmall)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -173,10 +202,32 @@ fun RemoteScreen(vm: MainViewModel) {
                     }
                 }
             }
+
+            s.sleepSecs?.let { left ->
+                Text(
+                    if (left > 0) "Sleep timer: ${(left + 59) / 60} min left" else "Sleep timer",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(listOf(0 to "Off", 900 to "15 min", 1800 to "30 min", 3600 to "60 min", 5400 to "90 min")) { (secs, label) ->
+                        AssistChip(onClick = { vm.setSleep(secs) }, label = { Text(label) })
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
         }
     }
 
     if (showSettings) SettingsDialog(s, vm) { showSettings = false }
+
+    s.report?.let { r ->
+        AlertDialog(
+            onDismissRequest = vm::clearReport,
+            title = { Text("Speaker features") },
+            text = { Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = vm::clearReport) { Text("Close") } }
+        )
+    }
 }
 
 @Composable
@@ -211,6 +262,7 @@ fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
                 }
                 if (s.scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
                 s.scanMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                OutlinedButton(onClick = { vm.diagnose(); onClose() }) { Text("Check speaker features") }
                 HorizontalDivider()
                 Text("Enter manually", style = MaterialTheme.typography.titleSmall)
                 OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)
