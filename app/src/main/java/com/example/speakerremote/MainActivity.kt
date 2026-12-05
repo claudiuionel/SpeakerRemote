@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +22,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -29,6 +32,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private val Scheme = darkColorScheme(
     primary = Color(0xFF7FD6C2), onPrimary = Color(0xFF00382E),
@@ -136,6 +140,15 @@ fun RemoteScreen(vm: MainViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    s.art?.let { bmp ->
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Album art",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(200.dp).clip(RoundedCornerShape(12.dp))
+                        )
+                        Spacer(Modifier.height(16.dp))
+                    }
                     Text(
                         s.title.ifBlank { "Nothing playing" },
                         style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis
@@ -203,6 +216,23 @@ fun RemoteScreen(vm: MainViewModel) {
                 }
             }
 
+            if (s.bands.isNotEmpty()) {
+                Text("Custom equalizer", style = MaterialTheme.typography.titleSmall)
+                s.bands.forEach { b ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(b.label, Modifier.width(72.dp), style = MaterialTheme.typography.bodyMedium)
+                        Slider(
+                            value = b.value.toFloat(),
+                            onValueChange = { vm.setBand(b.key, it.roundToInt()) },
+                            valueRange = b.min.toFloat()..b.max.toFloat(),
+                            steps = (b.max - b.min - 1).coerceAtLeast(0),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text("${b.value}", Modifier.width(32.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
             s.sleepSecs?.let { left ->
                 Text(
                     if (left > 0) "Sleep timer: ${(left + 59) / 60} min left" else "Sleep timer",
@@ -251,10 +281,11 @@ fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
                     ) {
                         Icon(Icons.Default.Speaker, null)
                         Spacer(Modifier.width(12.dp))
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(f.name)
                             Text(f.ip, style = MaterialTheme.typography.bodySmall)
                         }
+                        IconButton(onClick = { vm.removeKnown(f.ip) }) { Icon(Icons.Default.Close, "Remove from list") }
                     }
                 }
                 OutlinedButton(onClick = { vm.scan(pin) }, enabled = !s.scanning) {
@@ -267,6 +298,7 @@ fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
                 Text("Enter manually", style = MaterialTheme.typography.titleSmall)
                 OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)
                 OutlinedTextField(pin, { pin = it }, label = { Text("PIN") }, singleLine = true)
+                OutlinedButton(onClick = { vm.addSpeaker(ip, pin) }) { Text("Add to list") }
             }
         },
         confirmButton = { TextButton(onClick = { vm.saveSettings(ip, pin); onClose() }) { Text("Connect") } },

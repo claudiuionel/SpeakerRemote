@@ -1,6 +1,8 @@
 package com.example.speakerremote
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -10,6 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class Band(val key: Int, val label: String, val min: Int, val max: Int, val value: Int)
 
 data class UiState(
     val ip: String = "", val pin: String = "",
@@ -23,7 +27,9 @@ data class UiState(
     val known: List<Found> = emptyList(),
     val album: String = "", val durationMs: Long = 0, val positionMs: Long = 0,
     val shuffle: Boolean? = null, val repeat: Boolean? = null, val sleepSecs: Int? = null,
-    val presets: List<Entry> = emptyList(), val report: String? = null
+    val presets: List<Entry> = emptyList(), val report: String? = null,
+    val bands: List<Band> = emptyList(),
+    val art: Bitmap? = null
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -34,6 +40,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var volumeJob: Job? = null
     private var holdVolumeUntil = 0L
+    private var holdBandUntil = 0L
+    private var shownArtUri = ""
+    private val bandJobs = mutableMapOf<Int, Job>()
     private var staticLoaded = false
 
     init {
@@ -50,22 +59,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.save(ip, pin)
         api.configure(ip, pin)
         staticLoaded = false
-        _ui.update { it.copy(ip = ip.trim(), pin = pin.trim(), modes = emptyList(), eqs = emptyList(), presets = emptyList()) }
+        _ui.update { it.copy(ip = ip.trim(), pin = pin.trim(), modes = emptyList(), eqs = emptyList(), presets = emptyList(), bands = emptyList()) }
         refresh()
+    }
+
+    private fun mergeKnown(old: List<Found>, new: List<Found>): List<Found> {
+        val byIp = new.associateBy { it.ip }
+        return old.map { byIp[it.ip] ?: it } + new.filter { n -> old.none { it.ip == n.ip } }
     }
 
     fun scan(pin: String) = viewModelScope.launch {
         _ui.update { it.copy(scanning = true, scanMessage = null) }
-        val list = try { discoverSpeakers(getApplication(), pin.trim()) } catch (e: Exception) { emptyList() }
-        val merged = (list + _ui.value.known).distinctBy { it.ip }
-        if (list.isNotEmpty()) prefs.saveKnown(merged)
+        val saved = _ui.value.known.map { it.ip } + _ui.value.ip
+        val res = try {
+            discoverSpeakers(getApplication(), pin.trim(), saved)
+        } catch (e: Exception) {
+            ScanResult(emptyList(), "Scan failed: ${e.message}")
+        }
+        val merged = mergeKnown(_ui.value.known, res.found)
+        if (res.found.isNotEmpty()) prefs.saveKnown(merged)
         _ui.update {
             it.copy(
                 scanning = false, known = merged,
-                scanMessage = if (list.isEmpty()) "No speakers found. Enter the IP manually."
-                else "Found ${list.size} speaker(s). Tap one to connect."
+                scanMessage = if (res.found.isEmpty()) "No speakers found. ${res.summary} You can add a speaker by IP below."
+                else "Found ${res.found.size} speaker(s). ${res.summary} Tap one to connect."
             )
         }
+    }
+
+    fun addSpeaker(ip: String, pin: String) = viewModelScope.launch {
+        val clean = ip.trim()
+        if (clean.isEmpty()) return@launch
+        val probed = probeSpeaker(clean, pin.trim())
+        val merged = mergeKnown(_ui.value.known, listOf(probed ?: Found(clean, "Speaker $clean")))
+        prefs.saveKnown(merged)
+        _ui.update {
+            it.copy(
+                known = merged,
+                scanMessage = if (probed != null) "Added ${probed.name}."
+                else "Added $clean, but it did not answer. Check the IP and PIN."
+            )
+        }
+    }
+
+    fun removeKnown(ip: String) = viewModelScope.launch {
+        val k = _ui.value.known.filter { it.ip != ip }
+        prefs.saveKnown(k)
+        _ui.update { it.copy(known = k) }
     }
 
     suspend fun refresh() {
@@ -84,6 +124,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val position = api.get("netRemote.play.position")?.toLongOrNull()
             val shuffle = api.get("netRemote.play.shuffle")
             val repeat = api.get("netRemote.play.repeat")
+            val artUri = api.get("netRemote.play.info.graphicUri").orEmpty()
+            val bandVals = _ui.value.bands.map { api.get("netRemote.sys.audio.eqCustom.param${it.key}")?.toIntOrNull() }
             val sleep = api.get("netRemote.sys.sleep")?.toIntOrNull()
             _ui.update { c ->
                 c.copy(
@@ -96,22 +138,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     eq = eq ?: c.eq,
                     durationMs = duration ?: 0L, positionMs = position ?: 0L,
                     shuffle = shuffle?.let { it == "1" }, repeat = repeat?.let { it == "1" },
-                    sleepSecs = sleep
+                    sleepSecs = sleep,
+                    bands = c.bands.mapIndexed { i, b ->
+                        val bv = bandVals.getOrNull(i)
+                        if (bv != null && System.currentTimeMillis() > holdBandUntil) b.copy(value = bv) else b
+                    }
                 )
             }
+            updateArt(artUri)
         } catch (e: Exception) {
             _ui.update { it.copy(connected = false, error = e.message ?: "Cannot reach speaker") }
         }
     }
 
+    private fun updateArt(uri: String) {
+        if (uri == shownArtUri) return
+        shownArtUri = uri
+        if (uri.isBlank()) { _ui.update { it.copy(art = null) }; return }
+        viewModelScope.launch {
+            val bmp = api.fetchImage(uri)?.let { decodeArt(it) }
+            if (uri == shownArtUri) _ui.update { it.copy(art = bmp) }
+        }
+    }
+
+    private fun decodeArt(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 1000) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
     private suspend fun loadStatic() {
         val name = api.get("netRemote.sys.info.friendlyName")
+        if (!name.isNullOrBlank() && _ui.value.ip.isNotBlank()) {
+            val merged = mergeKnown(_ui.value.known, listOf(Found(_ui.value.ip, name)))
+            if (merged != _ui.value.known) { prefs.saveKnown(merged); _ui.update { it.copy(known = merged) } }
+        }
         val steps = api.get("netRemote.sys.caps.volumeSteps")?.toIntOrNull() ?: 32
         val modes = api.list("netRemote.sys.caps.validModes", 20)
         val eqs = runCatching { api.list("netRemote.sys.caps.eqPresets", 15) }.getOrDefault(emptyList())
         val presets = runCatching { api.list("netRemote.nav.presets", 20) }
             .getOrDefault(emptyList()).filter { it.label.isNotBlank() }
-        _ui.update { it.copy(name = name ?: it.name, maxVolume = steps, modes = modes, eqs = eqs, presets = presets) }
+        val bands = runCatching { api.listFields("netRemote.sys.caps.eqBands", 10) }.getOrDefault(emptyList())
+            .mapNotNull { (key, f) ->
+                val min = f["min"]?.toIntOrNull()
+                val max = f["max"]?.toIntOrNull()
+                if (min == null || max == null || max <= min) null
+                else Band(key, f["label"].orEmpty().ifBlank { "Band $key" }, min, max, 0)
+            }
+        _ui.update { it.copy(name = name ?: it.name, maxVolume = steps, modes = modes, eqs = eqs, presets = presets, bands = bands) }
         staticLoaded = true
     }
 
@@ -130,6 +206,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleRepeat() = act { api.set("netRemote.play.repeat", if (_ui.value.repeat == true) 0 else 1) }
     fun setSleep(secs: Int) = act { api.set("netRemote.sys.sleep", secs) }
     fun selectPreset(key: Int) = act { api.set("netRemote.nav.action.selectPreset", key) }
+
+    private fun customEqKey() = _ui.value.eqs.firstOrNull {
+        it.label.contains("my eq", ignoreCase = true) || it.label.contains("custom", ignoreCase = true)
+    }?.key
+
+    /** Moves a custom equalizer band; switches to the custom preset first and waits until the slider is still. */
+    fun setBand(key: Int, value: Int) {
+        holdBandUntil = System.currentTimeMillis() + 2500
+        _ui.update { s -> s.copy(bands = s.bands.map { if (it.key == key) it.copy(value = value) else it }) }
+        bandJobs[key]?.cancel()
+        bandJobs[key] = viewModelScope.launch {
+            delay(250)
+            try {
+                customEqKey()?.let { k ->
+                    if (_ui.value.eq != k) { api.set("netRemote.sys.audio.eqPreset", k); _ui.update { it.copy(eq = k) } }
+                }
+                api.set("netRemote.sys.audio.eqCustom.param$key", value)
+            } catch (e: Exception) {
+                _ui.update { it.copy(connected = false, error = e.message) }
+            }
+        }
+    }
     fun clearReport() { _ui.update { it.copy(report = null) } }
 
     /** Asks the speaker about a list of features and shows which ones it answers. */
@@ -140,7 +238,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             "netRemote.sys.audio.eqPreset", "netRemote.sys.audio.eqCustom.param0",
             "netRemote.sys.audio.eqCustom.param1", "netRemote.sys.sleep",
             "netRemote.play.shuffle", "netRemote.play.repeat", "netRemote.play.position",
-            "netRemote.play.info.duration", "netRemote.play.info.album", "netRemote.play.info.graphicUri"
+            "netRemote.play.info.duration", "netRemote.play.info.album", "netRemote.play.info.graphicUri",
+            "netRemote.multiroom.caps.maxClients", "netRemote.multiroom.group.state",
+            "netRemote.multiroom.group.name", "netRemote.multiroom.group.id",
+            "netRemote.multiroom.group.masterVolume", "netRemote.multiroom.group.streamable",
+            "netRemote.multiroom.device.serverStatus"
         )
         val sb = StringBuilder()
         try {
@@ -150,6 +252,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         } catch (e: Exception) {
             sb.append("Error: ${e.message}")
+        }
+        val devices = runCatching { api.listFields("netRemote.multiroom.device.listAll", 10) }.getOrNull()
+        sb.append("\nMultiroom devices: ")
+        when {
+            devices == null -> sb.append("not supported\n")
+            devices.isEmpty() -> sb.append("none listed\n")
+            else -> devices.forEach { (k, f) -> sb.append("\n  $k: $f") }
         }
         _ui.update { it.copy(report = sb.toString()) }
     }

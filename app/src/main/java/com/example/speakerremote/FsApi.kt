@@ -93,6 +93,29 @@ class FsApi {
             }.toList()
     }
 
+    /** Downloads album art; returns null on any failure. */
+    suspend fun fetchImage(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            client.newCall(Request.Builder().url(url).build()).execute().use {
+                if (it.isSuccessful) it.body?.bytes() else null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Like list(), but returns every field of each item (used for the equalizer band limits). */
+    suspend fun listFields(node: String, max: Int): List<Pair<Int, Map<String, String>>> {
+        val xml = call("LIST_GET_NEXT/$node/-1", "&maxItems=$max")
+        return Regex("<item key=\"(\\d+)\">(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml).map { m ->
+            val fields = Regex("<field name=\"(\\w+)\">(.*?)</field>", RegexOption.DOT_MATCHES_ALL)
+                .findAll(m.groupValues[2]).associate { f ->
+                    f.groupValues[1] to unescape(f.groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
+                }
+            m.groupValues[1].toInt() to fields
+        }.toList()
+    }
+
     private fun tag(xml: String, name: String) =
         Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1)?.trim()
 
