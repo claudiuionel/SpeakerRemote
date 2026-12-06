@@ -15,6 +15,8 @@ import kotlinx.coroutines.launch
 
 data class Band(val key: Int, val label: String, val min: Int, val max: Int, val value: Int)
 
+data class NavItem(val key: Int, val name: String, val type: Int)
+
 data class UiState(
     val ip: String = "", val pin: String = "",
     val connected: Boolean = false, val error: String? = null,
@@ -29,7 +31,9 @@ data class UiState(
     val shuffle: Boolean? = null, val repeat: Boolean? = null, val sleepSecs: Int? = null,
     val presets: List<Entry> = emptyList(), val report: String? = null,
     val bands: List<Band> = emptyList(),
-    val art: Bitmap? = null
+    val art: Bitmap? = null,
+    val browse: Boolean = false, val navItems: List<NavItem> = emptyList(),
+    val navBusy: Boolean = false, val navMessage: String? = null, val navHasMore: Boolean = false
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -136,7 +140,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     title = title ?: c.title, artist = artist ?: c.artist, album = album.orEmpty(),
                     playing = status?.let { it == 2 } ?: c.playing,
                     eq = eq ?: c.eq,
-                    durationMs = duration ?: 0L, positionMs = position ?: 0L,
+                    durationMs = (duration ?: 0L).takeIf { it < 4_000_000_000L } ?: 0L,
+                    positionMs = (position ?: 0L).takeIf { it < 4_000_000_000L } ?: 0L,
                     shuffle = shuffle?.let { it == "1" }, repeat = repeat?.let { it == "1" },
                     sleepSecs = sleep,
                     bands = c.bands.mapIndexed { i, b ->
@@ -149,6 +154,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) {
             _ui.update { it.copy(connected = false, error = e.message ?: "Cannot reach speaker") }
         }
+    }
+
+    // ---- Browse (internet radio, media server, ...) ----
+
+    private suspend fun waitNavReady() {
+        repeat(12) {
+            val st = api.get("netRemote.nav.status")
+            if (st == null) { delay(300); return }
+            if (st == "1") return
+            delay(250)
+        }
+    }
+
+    private suspend fun loadNav(from: Int = -1, append: Boolean = false) {
+        waitNavReady()
+        val items = api.listFields("netRemote.nav.list", 40, from).map { (key, f) ->
+            NavItem(key, f["name"].orEmpty(), f["type"]?.toIntOrNull() ?: 0)
+        }
+        _ui.update {
+            it.copy(
+                navItems = if (append) it.navItems + items else items,
+                navBusy = false, navHasMore = items.size >= 40,
+                navMessage = if (items.isEmpty() && !append) "Nothing to browse in this source." else null
+            )
+        }
+    }
+
+    private fun navFail(e: Exception) {
+        _ui.update { it.copy(navBusy = false, navMessage = "Browsing failed: ${e.message}") }
+    }
+
+    fun openBrowse() = viewModelScope.launch {
+        _ui.update { it.copy(browse = true, navBusy = true, navItems = emptyList(), navMessage = null, navHasMore = false) }
+        try { api.set("netRemote.nav.state", 1); delay(150); loadNav() } catch (e: Exception) { navFail(e) }
+    }
+
+    fun closeBrowse() { _ui.update { it.copy(browse = false) } }
+
+    fun navOpen(item: NavItem) = viewModelScope.launch {
+        _ui.update { it.copy(navBusy = true) }
+        try {
+            if (item.type == 0) {
+                api.set("netRemote.nav.action.navigate", item.key)
+                loadNav()
+            } else {
+                api.set("netRemote.nav.action.selectItem", item.key)
+                _ui.update { it.copy(browse = false, navBusy = false) }
+                delay(500)
+                refresh()
+            }
+        } catch (e: Exception) { navFail(e) }
+    }
+
+    fun navUp() = viewModelScope.launch {
+        _ui.update { it.copy(navBusy = true) }
+        try { api.set("netRemote.nav.action.navigate", 4294967295L); loadNav() } catch (e: Exception) { navFail(e) }
+    }
+
+    fun navMore() = viewModelScope.launch {
+        val last = _ui.value.navItems.lastOrNull() ?: return@launch
+        _ui.update { it.copy(navBusy = true) }
+        try { loadNav(last.key, append = true) } catch (e: Exception) { navFail(e) }
     }
 
     private fun updateArt(uri: String) {
@@ -205,7 +272,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleShuffle() = act { api.set("netRemote.play.shuffle", if (_ui.value.shuffle == true) 0 else 1) }
     fun toggleRepeat() = act { api.set("netRemote.play.repeat", if (_ui.value.repeat == true) 0 else 1) }
     fun setSleep(secs: Int) = act { api.set("netRemote.sys.sleep", secs) }
-    fun selectPreset(key: Int) = act { api.set("netRemote.nav.action.selectPreset", key) }
+    fun selectPreset(key: Int) = act {
+        api.set("netRemote.nav.state", 1)
+        delay(150)
+        api.set("netRemote.nav.action.selectPreset", key)
+    }
 
     private fun customEqKey() = _ui.value.eqs.firstOrNull {
         it.label.contains("my eq", ignoreCase = true) || it.label.contains("custom", ignoreCase = true)

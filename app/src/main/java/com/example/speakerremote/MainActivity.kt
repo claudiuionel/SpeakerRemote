@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -59,7 +60,7 @@ private fun iconFor(id: String, label: String): ImageVector {
     return when {
         "bluetooth" in t -> Icons.Default.Bluetooth
         "spotify" in t -> Icons.Default.MusicNote
-        "radio" in t || "dab" in t || "fm" in t -> Icons.Default.Radio
+        "radio" in t || "dab" in t || "fm" in t || "internet" in t || id.trim().equals("ir", true) -> Icons.Default.Radio
         "dlna" in t || "music player" in t || "cast" in t || "upnp" in t -> Icons.Default.Cast
         "aux" in t -> Icons.Default.Cable
         else -> Icons.Default.Speaker
@@ -133,6 +134,11 @@ fun RemoteScreen(vm: MainViewModel) {
                         leadingIcon = { Icon(iconFor(m.id, m.label), null, Modifier.size(18.dp)) }
                     )
                 }
+            }
+            FilledTonalButton(onClick = vm::openBrowse) {
+                Icon(Icons.Default.Folder, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Browse")
             }
 
             Card(
@@ -249,6 +255,34 @@ fun RemoteScreen(vm: MainViewModel) {
     }
 
     if (showSettings) SettingsDialog(s, vm) { showSettings = false }
+
+    if (s.browse) {
+        AlertDialog(
+            onDismissRequest = vm::closeBrowse,
+            title = { Text("Browse") },
+            text = {
+                Column {
+                    if (s.navBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    s.navMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        items(s.navItems) { n ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable { vm.navOpen(n) }.padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(if (n.type == 0) Icons.Default.Folder else Icons.Default.MusicNote, null)
+                                Spacer(Modifier.width(12.dp))
+                                Text(n.name.ifBlank { "(unnamed)" }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (s.navHasMore) item { TextButton(onClick = vm::navMore) { Text("Load more") } }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = vm::closeBrowse) { Text("Close") } },
+            dismissButton = { TextButton(onClick = vm::navUp) { Text("Up") } }
+        )
+    }
 
     s.report?.let { r ->
         AlertDialog(

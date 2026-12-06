@@ -105,8 +105,8 @@ class FsApi {
     }
 
     /** Like list(), but returns every field of each item (used for the equalizer band limits). */
-    suspend fun listFields(node: String, max: Int): List<Pair<Int, Map<String, String>>> {
-        val xml = call("LIST_GET_NEXT/$node/-1", "&maxItems=$max")
+    suspend fun listFields(node: String, max: Int, from: Int = -1): List<Pair<Int, Map<String, String>>> {
+        val xml = call("LIST_GET_NEXT/$node/$from", "&maxItems=$max")
         return Regex("<item key=\"(\\d+)\">(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml).map { m ->
             val fields = Regex("<field name=\"(\\w+)\">(.*?)</field>", RegexOption.DOT_MATCHES_ALL)
                 .findAll(m.groupValues[2]).associate { f ->
