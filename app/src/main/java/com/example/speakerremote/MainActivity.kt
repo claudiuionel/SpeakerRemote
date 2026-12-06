@@ -26,6 +26,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -72,6 +74,7 @@ private fun iconFor(id: String, label: String): ImageVector {
 fun RemoteScreen(vm: MainViewModel) {
     val s by vm.ui.collectAsStateWithLifecycle()
     var showSettings by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(Unit) {
@@ -222,6 +225,13 @@ fun RemoteScreen(vm: MainViewModel) {
                 }
             }
 
+            s.loudness?.let { on ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Loudness", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Switch(checked = on, onCheckedChange = { vm.toggleLoudness() })
+                }
+            }
+
             if (s.bands.isNotEmpty()) {
                 Text("Custom equalizer", style = MaterialTheme.typography.titleSmall)
                 s.bands.forEach { b ->
@@ -289,7 +299,8 @@ fun RemoteScreen(vm: MainViewModel) {
             onDismissRequest = vm::clearReport,
             title = { Text("Speaker features") },
             text = { Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = vm::clearReport) { Text("Close") } }
+            confirmButton = { TextButton(onClick = vm::clearReport) { Text("Close") } },
+            dismissButton = { TextButton(onClick = { clipboard.setText(AnnotatedString(r)) }) { Text("Copy") } }
         )
     }
 }
@@ -298,6 +309,7 @@ fun RemoteScreen(vm: MainViewModel) {
 fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
     var ip by remember(s.ip) { mutableStateOf(s.ip) }
     var pin by remember(s.pin) { mutableStateOf(s.pin) }
+    var newName by remember(s.name) { mutableStateOf(s.name) }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("Speakers") },
@@ -328,6 +340,8 @@ fun SettingsDialog(s: UiState, vm: MainViewModel, onClose: () -> Unit) {
                 if (s.scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
                 s.scanMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 OutlinedButton(onClick = { vm.diagnose(); onClose() }) { Text("Check speaker features") }
+                OutlinedTextField(newName, { newName = it }, label = { Text("Name of connected speaker") }, singleLine = true)
+                OutlinedButton(onClick = { vm.rename(newName); onClose() }) { Text("Rename speaker") }
                 HorizontalDivider()
                 Text("Enter manually", style = MaterialTheme.typography.titleSmall)
                 OutlinedTextField(ip, { ip = it }, label = { Text("IP address") }, singleLine = true)

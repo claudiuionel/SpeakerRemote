@@ -33,7 +33,8 @@ data class UiState(
     val bands: List<Band> = emptyList(),
     val art: Bitmap? = null,
     val browse: Boolean = false, val navItems: List<NavItem> = emptyList(),
-    val navBusy: Boolean = false, val navMessage: String? = null, val navHasMore: Boolean = false
+    val navBusy: Boolean = false, val navMessage: String? = null, val navHasMore: Boolean = false,
+    val loudness: Boolean? = null
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -128,6 +129,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val position = api.get("netRemote.play.position")?.toLongOrNull()
             val shuffle = api.get("netRemote.play.shuffle")
             val repeat = api.get("netRemote.play.repeat")
+            val loud = api.get("netRemote.sys.audio.eqLoudness")
             val artUri = api.get("netRemote.play.info.graphicUri").orEmpty()
             val bandVals = _ui.value.bands.map { api.get("netRemote.sys.audio.eqCustom.param${it.key}")?.toIntOrNull() }
             val sleep = api.get("netRemote.sys.sleep")?.toIntOrNull()
@@ -144,6 +146,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     positionMs = (position ?: 0L).takeIf { it < 4_000_000_000L } ?: 0L,
                     shuffle = shuffle?.let { it == "1" }, repeat = repeat?.let { it == "1" },
                     sleepSecs = sleep,
+                    loudness = loud?.let { it == "1" },
                     bands = c.bands.mapIndexed { i, b ->
                         val bv = bandVals.getOrNull(i)
                         if (bv != null && System.currentTimeMillis() > holdBandUntil) b.copy(value = bv) else b
@@ -272,6 +275,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleShuffle() = act { api.set("netRemote.play.shuffle", if (_ui.value.shuffle == true) 0 else 1) }
     fun toggleRepeat() = act { api.set("netRemote.play.repeat", if (_ui.value.repeat == true) 0 else 1) }
     fun setSleep(secs: Int) = act { api.set("netRemote.sys.sleep", secs) }
+    fun toggleLoudness() = act { api.set("netRemote.sys.audio.eqLoudness", if (_ui.value.loudness == true) 0 else 1) }
+    fun rename(newName: String) = act {
+        val n = newName.trim()
+        if (n.isNotEmpty()) { api.set("netRemote.sys.info.friendlyName", n); staticLoaded = false }
+    }
     fun selectPreset(key: Int) = act {
         api.set("netRemote.nav.state", 1)
         delay(150)
@@ -301,35 +309,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun clearReport() { _ui.update { it.copy(report = null) } }
 
-    /** Asks the speaker about a list of features and shows which ones it answers. */
+    /** Asks the speaker about many common features and lists which ones it supports (copyable from the dialog). */
     fun diagnose() = viewModelScope.launch {
-        val nodes = listOf(
-            "netRemote.sys.info.version", "netRemote.sys.net.wlan.rssi", "netRemote.sys.power",
-            "netRemote.sys.mode", "netRemote.sys.audio.volume", "netRemote.sys.audio.mute",
-            "netRemote.sys.audio.eqPreset", "netRemote.sys.audio.eqCustom.param0",
-            "netRemote.sys.audio.eqCustom.param1", "netRemote.sys.sleep",
-            "netRemote.play.shuffle", "netRemote.play.repeat", "netRemote.play.position",
-            "netRemote.play.info.duration", "netRemote.play.info.album", "netRemote.play.info.graphicUri",
-            "netRemote.multiroom.caps.maxClients", "netRemote.multiroom.group.state",
-            "netRemote.multiroom.group.name", "netRemote.multiroom.group.id",
-            "netRemote.multiroom.group.masterVolume", "netRemote.multiroom.group.streamable",
-            "netRemote.multiroom.device.serverStatus"
+        val groups = linkedMapOf(
+            "Info" to listOf(
+                "netRemote.sys.info.version", "netRemote.sys.info.friendlyName", "netRemote.sys.info.radioId",
+                "netRemote.sys.net.wlan.rssi", "netRemote.sys.net.wlan.connectedSSID",
+                "netRemote.sys.net.ipConfig.address", "netRemote.sys.clock.localTime", "netRemote.sys.clock.mode"
+            ),
+            "Audio" to listOf(
+                "netRemote.sys.audio.volume", "netRemote.sys.audio.mute", "netRemote.sys.caps.volumeSteps",
+                "netRemote.sys.audio.eqPreset", "netRemote.sys.audio.eqLoudness",
+                "netRemote.sys.audio.eqCustom.param0", "netRemote.sys.audio.eqCustom.param1",
+                "netRemote.sys.audio.eqCustom.param2"
+            ),
+            "Playback" to listOf(
+                "netRemote.sys.power", "netRemote.sys.mode", "netRemote.play.status", "netRemote.play.caps",
+                "netRemote.play.shuffle", "netRemote.play.repeat", "netRemote.play.position",
+                "netRemote.play.info.duration", "netRemote.play.info.name", "netRemote.play.info.artist",
+                "netRemote.play.info.album", "netRemote.play.info.text", "netRemote.play.info.graphicUri"
+            ),
+            "Navigation" to listOf(
+                "netRemote.nav.state", "netRemote.nav.status", "netRemote.nav.numItems", "netRemote.nav.caps"
+            ),
+            "Timers" to listOf(
+                "netRemote.sys.sleep", "netRemote.sys.alarm.status", "netRemote.sys.alarm.duration",
+                "netRemote.sys.alarm.snooze"
+            ),
+            "Multiroom" to listOf(
+                "netRemote.multiroom.caps.maxClients", "netRemote.multiroom.group.state",
+                "netRemote.multiroom.group.name", "netRemote.multiroom.group.id",
+                "netRemote.multiroom.group.masterVolume", "netRemote.multiroom.group.streamable",
+                "netRemote.multiroom.device.serverStatus"
+            )
+        )
+        val lists = listOf(
+            "Source modes" to "netRemote.sys.caps.validModes", "Equalizer presets" to "netRemote.sys.caps.eqPresets",
+            "Equalizer bands" to "netRemote.sys.caps.eqBands", "Presets" to "netRemote.nav.presets",
+            "Alarms" to "netRemote.sys.alarm.config", "Multiroom devices" to "netRemote.multiroom.device.listAll"
         )
         val sb = StringBuilder()
         try {
-            for (n in nodes) {
-                val v = api.get(n)
-                sb.append(if (v != null) "OK   $n = $v\n" else "--   $n (not supported)\n")
+            for ((title, nodes) in groups) {
+                sb.append("== $title ==\n")
+                for (n in nodes) {
+                    val short = n.removePrefix("netRemote.")
+                    val v = api.get(n)
+                    sb.append(if (v != null) "OK  $short = $v\n" else "--  $short\n")
+                }
+                sb.append("\n")
+            }
+            for ((title, node) in lists) {
+                sb.append("== $title ==\n")
+                val items = runCatching { api.listFields(node, 20) }.getOrNull()
+                when {
+                    items == null -> sb.append("not supported\n")
+                    items.isEmpty() -> sb.append("none\n")
+                    else -> items.forEach { (k, f) -> sb.append("$k: $f\n") }
+                }
+                sb.append("\n")
             }
         } catch (e: Exception) {
             sb.append("Error: ${e.message}")
-        }
-        val devices = runCatching { api.listFields("netRemote.multiroom.device.listAll", 10) }.getOrNull()
-        sb.append("\nMultiroom devices: ")
-        when {
-            devices == null -> sb.append("not supported\n")
-            devices.isEmpty() -> sb.append("none listed\n")
-            else -> devices.forEach { (k, f) -> sb.append("\n  $k: $f") }
         }
         _ui.update { it.copy(report = sb.toString()) }
     }

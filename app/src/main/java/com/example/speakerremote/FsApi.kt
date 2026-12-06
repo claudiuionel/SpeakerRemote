@@ -79,7 +79,7 @@ class FsApi {
     }
 
     suspend fun set(node: String, value: Any) {
-        call("SET/$node", "&value=$value")
+        call("SET/$node", "&value=${java.net.URLEncoder.encode(value.toString(), "UTF-8")}")
     }
 
     suspend fun list(node: String, max: Int): List<Entry> {
@@ -107,6 +107,8 @@ class FsApi {
     /** Like list(), but returns every field of each item (used for the equalizer band limits). */
     suspend fun listFields(node: String, max: Int, from: Int = -1): List<Pair<Int, Map<String, String>>> {
         val xml = call("LIST_GET_NEXT/$node/$from", "&maxItems=$max")
+        val st = tag(xml, "status")
+        if (st != null && st.startsWith("FS_NODE")) throw IOException("not supported ($st)")
         return Regex("<item key=\"(\\d+)\">(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml).map { m ->
             val fields = Regex("<field name=\"(\\w+)\">(.*?)</field>", RegexOption.DOT_MATCHES_ALL)
                 .findAll(m.groupValues[2]).associate { f ->

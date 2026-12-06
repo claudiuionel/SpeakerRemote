@@ -4,17 +4,22 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -55,16 +60,18 @@ suspend fun discoverSpeakers(ctx: Context, pin: String, savedIps: List<String>):
     val savedJob = async { saved.map { ip -> async { probe(ip, pin, slowClient, pc) } }.awaitAll().filterNotNull() }
     val targets = scanTargets(ctx, savedIps)
     val sweep = async { probeAll(targets.ips.filter { it !in saved }, pin, pc) }
+    val ssdp = async { ssdpScan(ctx) }
     val nsdIps = nsdScan(ctx)
+    val ssdpIps = ssdp.await()
     val fromSaved = savedJob.await()
     val fromSweep = sweep.await()
     val retry = pc.slow.filter { ip -> ip !in saved && fromSweep.none { it.ip == ip } }
     val retried = retry.map { ip -> async { probe(ip, pin, slowClient, pc) } }.awaitAll().filterNotNull()
-    val extra = probeAll(nsdIps - targets.ips.toSet() - saved.toSet(), pin, pc)
+    val extra = probeAll((nsdIps + ssdpIps) - targets.ips.toSet() - saved.toSet(), pin, pc)
     val all = (fromSaved + fromSweep + retried + extra).distinctBy { it.ip }.sortedBy { it.name.lowercase() }
     val notes = pc.notes.distinct().take(5)
     val summary = buildString {
-        append("Checked ${targets.ips.size} addresses (${targets.label}) and mDNS.")
+        append("Checked ${targets.ips.size} addresses (${targets.label}), mDNS and SSDP (${ssdpIps.size} devices answered).")
         if (retry.isNotEmpty()) append(" Retried ${retry.size} slow address(es).")
         if (notes.isNotEmpty()) append(" Replied but unusable: ${notes.joinToString("; ")}.")
     }
@@ -150,6 +157,45 @@ private suspend fun probe(ip: String, pin: String, client: OkHttpClient, pc: Pro
 
 /** Returns the speaker at [ip] (with its name when readable), or null if nothing FSAPI answers there. */
 suspend fun probeSpeaker(ip: String, pin: String): Found? = probe(ip, pin, slowClient, null)
+
+/** UPnP/SSDP search: Frontier Silicon speakers announce themselves with urn:schemas-frontier-silicon-com:fs_reference:fsapi:1. */
+private suspend fun ssdpScan(ctx: Context): Set<String> = withContext(Dispatchers.IO) {
+    val found = HashSet<String>()
+    val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    val lock = wifi.createMulticastLock("fsapi-ssdp").apply { setReferenceCounted(false) }
+    var socket: DatagramSocket? = null
+    try {
+        lock.acquire()
+        socket = DatagramSocket().apply { soTimeout = 600 }
+        val group = InetAddress.getByName("239.255.255.250")
+        repeat(2) {
+            for (st in listOf("urn:schemas-frontier-silicon-com:fs_reference:fsapi:1", "ssdp:all")) {
+                val msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n" +
+                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $st\r\n\r\n").toByteArray()
+                runCatching { socket.send(DatagramPacket(msg, msg.size, group, 1900)) }
+            }
+        }
+        val end = System.currentTimeMillis() + 4000
+        val buf = ByteArray(2048)
+        while (System.currentTimeMillis() < end) {
+            ensureActive()
+            try {
+                val p = DatagramPacket(buf, buf.size)
+                socket.receive(p)
+                val ip = p.address.hostAddress
+                if (ip != null && V4.matches(ip)) found.add(ip)
+            } catch (e: SocketTimeoutException) {
+                // keep listening until the window closes
+            }
+        }
+    } catch (e: Exception) {
+        // SSDP is a bonus; ignore failures
+    } finally {
+        socket?.close()
+        if (lock.isHeld) lock.release()
+    }
+    found
+}
 
 private suspend fun nsdScan(ctx: Context): Set<String> {
     val nsd = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
