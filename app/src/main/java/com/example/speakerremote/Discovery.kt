@@ -15,36 +15,65 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.Inet4Address
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 data class Found(val ip: String, val name: String)
 data class ScanResult(val found: List<Found>, val summary: String)
 
-// Follows redirects (some speakers bounce http to https) and accepts self-signed certificates.
-private val probeClient = OkHttpClient.Builder()
+// Both clients follow redirects (some speakers bounce http to https) and accept self-signed certificates.
+private val fastClient = OkHttpClient.Builder()
     .connectTimeout(1200, TimeUnit.MILLISECONDS)
     .readTimeout(2500, TimeUnit.MILLISECONDS)
     .trustLan()
     .build()
 
-/**
- * Finds FSAPI speakers: probes the phone's whole subnet, the /24 of every saved speaker
- * (in case the speakers sit in another range), and listens for mDNS (_fsapi._tcp.).
- */
-suspend fun discoverSpeakers(ctx: Context, pin: String, savedIps: List<String>): ScanResult = coroutineScope {
-    val targets = scanTargets(ctx, savedIps)
-    val sweep = async { probeAll(targets.ips, pin) }
-    val nsdIps = nsdScan(ctx)
-    val fromSweep = sweep.await()
-    val extra = probeAll(nsdIps - targets.ips.toSet(), pin)
-    val all = (fromSweep + extra).distinctBy { it.ip }.sortedBy { it.name.lowercase() }
-    ScanResult(all, "Checked ${targets.ips.size} addresses (${targets.label}) and mDNS.")
+// For speakers that are slow to wake up from Wi-Fi power saving.
+private val slowClient = fastClient.newBuilder()
+    .connectTimeout(4, TimeUnit.SECONDS)
+    .readTimeout(6, TimeUnit.SECONDS)
+    .build()
+
+private val V4 = Regex("""\d+\.\d+\.\d+\.\d+""")
+
+private class ProbeCtx {
+    val notes = ConcurrentLinkedQueue<String>()
+    val slow: MutableSet<String> = ConcurrentHashMap.newKeySet()
 }
 
-private class Targets(val ips: List<String>, val label: String)
+/**
+ * Finds FSAPI speakers. Saved speakers are checked first with long timeouts, then the phone's
+ * whole subnet and the /24 of every saved speaker are probed, and mDNS (_fsapi._tcp.) is
+ * consulted. Addresses that answered too slowly are retried with long timeouts.
+ */
+suspend fun discoverSpeakers(ctx: Context, pin: String, savedIps: List<String>): ScanResult = coroutineScope {
+    val pc = ProbeCtx()
+    val saved = savedIps.filter { V4.matches(it) }.distinct()
+    val savedJob = async { saved.map { ip -> async { probe(ip, pin, slowClient, pc) } }.awaitAll().filterNotNull() }
+    val targets = scanTargets(ctx, savedIps)
+    val sweep = async { probeAll(targets.ips.filter { it !in saved }, pin, pc) }
+    val nsdIps = nsdScan(ctx)
+    val fromSaved = savedJob.await()
+    val fromSweep = sweep.await()
+    val retry = pc.slow.filter { ip -> ip !in saved && fromSweep.none { it.ip == ip } }
+    val retried = retry.map { ip -> async { probe(ip, pin, slowClient, pc) } }.awaitAll().filterNotNull()
+    val extra = probeAll(nsdIps - targets.ips.toSet() - saved.toSet(), pin, pc)
+    val all = (fromSaved + fromSweep + retried + extra).distinctBy { it.ip }.sortedBy { it.name.lowercase() }
+    val notes = pc.notes.distinct().take(5)
+    val summary = buildString {
+        append("Checked ${targets.ips.size} addresses (${targets.label}) and mDNS.")
+        if (retry.isNotEmpty()) append(" Retried ${retry.size} slow address(es).")
+        if (notes.isNotEmpty()) append(" Replied but unusable: ${notes.joinToString("; ")}.")
+    }
+    ScanResult(all, summary)
+}
 
 private fun toIp(v: Int) = "${(v ushr 24) and 255}.${(v ushr 16) and 255}.${(v ushr 8) and 255}.${v and 255}"
+
+private class Targets(val ips: List<String>, val label: String)
 
 private fun scanTargets(ctx: Context, savedIps: List<String>): Targets {
     val ips = linkedSetOf<String>()
@@ -77,34 +106,50 @@ private fun scanTargets(ctx: Context, savedIps: List<String>): Targets {
     return Targets(ips.toList(), if (labels.isEmpty()) "no Wi-Fi network found" else labels.joinToString(", "))
 }
 
-private suspend fun probeAll(ips: Collection<String>, pin: String): List<Found> = coroutineScope {
-    val gate = Semaphore(64)
-    ips.map { ip -> async { gate.withPermit { probeSpeaker(ip, pin) } } }.awaitAll().filterNotNull()
+private suspend fun probeAll(ips: Collection<String>, pin: String, pc: ProbeCtx): List<Found> = coroutineScope {
+    val gate = Semaphore(40)
+    ips.map { ip -> async { gate.withPermit { probe(ip, pin, fastClient, pc) } } }.awaitAll().filterNotNull()
 }
 
-private fun fetch(url: String): String? =
-    probeClient.newCall(Request.Builder().url(url).build()).execute().use {
-        if (it.isSuccessful) it.body?.string() else null
+private class Resp(val code: Int, val body: String)
+
+private fun get(client: OkHttpClient, url: String): Resp =
+    client.newCall(Request.Builder().url(url).build()).execute().use { Resp(it.code, it.body?.string().orEmpty()) }
+
+private suspend fun probe(ip: String, pin: String, client: OkHttpClient, pc: ProbeCtx?): Found? =
+    withContext(Dispatchers.IO) {
+        try {
+            val r = get(client, "http://$ip/fsapi/CREATE_SESSION?pin=$pin")
+            if (!r.body.contains("fsapiResponse")) {
+                if (pc != null && (r.body.contains("fsapi", true) || r.code == 401 || r.code == 403)) {
+                    pc.notes.add("$ip HTTP ${r.code}")
+                }
+                return@withContext null
+            }
+            val sid = Regex("<sessionId>(.*?)</sessionId>").find(r.body)?.groupValues?.get(1)
+            var name: String? = null
+            if (sid != null) {
+                name = try {
+                    val x = get(client, "http://$ip/fsapi/GET/netRemote.sys.info.friendlyName?pin=$pin&sid=$sid")
+                    Regex("<c8_array>(.*?)</c8_array>", RegexOption.DOT_MATCHES_ALL).find(x.body)?.groupValues?.get(1)?.trim()
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            Found(ip, name?.takeIf { it.isNotBlank() } ?: "Speaker $ip")
+        } catch (e: SocketTimeoutException) {
+            if (pc != null && e.message.orEmpty().contains("connect", ignoreCase = true).not()) pc.slow.add(ip)
+            null
+        } catch (e: SSLException) {
+            pc?.notes?.add("$ip secure connection failed")
+            null
+        } catch (e: Exception) {
+            null
+        }
     }
 
 /** Returns the speaker at [ip] (with its name when readable), or null if nothing FSAPI answers there. */
-suspend fun probeSpeaker(ip: String, pin: String): Found? = withContext(Dispatchers.IO) {
-    try {
-        val body = fetch("http://$ip/fsapi/CREATE_SESSION?pin=$pin") ?: return@withContext null
-        if (!body.contains("fsapiResponse")) return@withContext null
-        val sid = Regex("<sessionId>(.*?)</sessionId>").find(body)?.groupValues?.get(1)
-        var name: String? = null
-        if (sid != null) {
-            val x = fetch("http://$ip/fsapi/GET/netRemote.sys.info.friendlyName?pin=$pin&sid=$sid")
-            name = x?.let {
-                Regex("<c8_array>(.*?)</c8_array>", RegexOption.DOT_MATCHES_ALL).find(it)?.groupValues?.get(1)?.trim()
-            }
-        }
-        Found(ip, name?.takeIf { it.isNotBlank() } ?: "Speaker $ip")
-    } catch (e: Exception) {
-        null
-    }
-}
+suspend fun probeSpeaker(ip: String, pin: String): Found? = probe(ip, pin, slowClient, null)
 
 private suspend fun nsdScan(ctx: Context): Set<String> {
     val nsd = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
