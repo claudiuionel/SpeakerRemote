@@ -17,6 +17,8 @@ data class Band(val key: Int, val label: String, val min: Int, val max: Int, val
 
 data class NavItem(val key: Int, val name: String, val type: Int)
 
+data class MrDevice(val udn: String, val name: String, val ip: String, val role: Int)
+
 data class UiState(
     val ip: String = "", val pin: String = "",
     val connected: Boolean = false, val error: String? = null,
@@ -34,7 +36,10 @@ data class UiState(
     val art: Bitmap? = null,
     val browse: Boolean = false, val navItems: List<NavItem> = emptyList(),
     val navBusy: Boolean = false, val navMessage: String? = null, val navHasMore: Boolean = false,
-    val loudness: Boolean? = null
+    val loudness: Boolean? = null,
+    val groupState: Int? = null, val groupName: String = "", val groupVolume: Int? = null,
+    val mrOpen: Boolean = false, val mrBusy: Boolean = false, val mrMessage: String? = null,
+    val mrDevices: List<MrDevice> = emptyList()
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -46,6 +51,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var volumeJob: Job? = null
     private var holdVolumeUntil = 0L
     private var holdBandUntil = 0L
+    private var holdGroupUntil = 0L
+    private var groupVolumeJob: Job? = null
     private var shownArtUri = ""
     private val bandJobs = mutableMapOf<Int, Job>()
     private var staticLoaded = false
@@ -130,6 +137,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val shuffle = api.get("netRemote.play.shuffle")
             val repeat = api.get("netRemote.play.repeat")
             val loud = api.get("netRemote.sys.audio.eqLoudness")
+            val gState = api.get("netRemote.multiroom.group.state")?.toIntOrNull()
+            val gName = api.get("netRemote.multiroom.group.name")
+            val gVol = api.get("netRemote.multiroom.group.masterVolume")?.toIntOrNull()
             val artUri = api.get("netRemote.play.info.graphicUri").orEmpty()
             val bandVals = _ui.value.bands.map { api.get("netRemote.sys.audio.eqCustom.param${it.key}")?.toIntOrNull() }
             val sleep = api.get("netRemote.sys.sleep")?.toIntOrNull()
@@ -147,6 +157,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     shuffle = shuffle?.let { it == "1" }, repeat = repeat?.let { it == "1" },
                     sleepSecs = sleep,
                     loudness = loud?.let { it == "1" },
+                    groupState = gState, groupName = gName.orEmpty(),
+                    groupVolume = if (gVol != null && System.currentTimeMillis() > holdGroupUntil) gVol else c.groupVolume,
                     bands = c.bands.mapIndexed { i, b ->
                         val bv = bandVals.getOrNull(i)
                         if (bv != null && System.currentTimeMillis() > holdBandUntil) b.copy(value = bv) else b
@@ -221,6 +233,76 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         try { loadNav(last.key, append = true) } catch (e: Exception) { navFail(e) }
     }
 
+    // ---- Multiroom (play the same source on several speakers) ----
+
+    private suspend fun loadDevices() {
+        try {
+            val list = api.listFields("netRemote.multiroom.device.listAll", 10).map { (_, f) ->
+                MrDevice(
+                    f["udn"].orEmpty(), f["friendlyname"].orEmpty().ifBlank { "Speaker" },
+                    f["ipaddress"].orEmpty(), f["grouprole"]?.toIntOrNull() ?: 0
+                )
+            }.filter { it.udn.isNotBlank() }
+            _ui.update {
+                it.copy(
+                    mrDevices = list, mrBusy = false,
+                    mrMessage = if (list.isEmpty()) "No other multiroom speakers found. They must be on the same network and support multiroom." else null
+                )
+            }
+        } catch (e: Exception) {
+            _ui.update { it.copy(mrBusy = false, mrMessage = "Multiroom is not available: ${e.message}") }
+        }
+    }
+
+    fun openGroup() = viewModelScope.launch {
+        _ui.update { it.copy(mrOpen = true, mrBusy = true, mrMessage = null, mrDevices = emptyList()) }
+        loadDevices()
+    }
+
+    fun closeGroup() { _ui.update { it.copy(mrOpen = false) } }
+
+    /** Makes this speaker the group leader (if it is not already) and adds [d] to the group. */
+    fun groupWith(d: MrDevice) = viewModelScope.launch {
+        _ui.update { it.copy(mrBusy = true, mrMessage = null) }
+        try {
+            var created: String? = null
+            if (_ui.value.groupState != 2) {
+                created = api.set("netRemote.multiroom.group.create", "Group")
+                delay(800)
+            }
+            val added = api.set("netRemote.multiroom.group.addClient", d.udn)
+            delay(1000)
+            refresh()
+            _ui.update { it.copy(mrBusy = false, mrMessage = "create=${created ?: "-"}, addClient=$added, group state=${it.groupState}") }
+        } catch (e: Exception) {
+            _ui.update { it.copy(mrBusy = false, mrMessage = "Failed: ${e.message}") }
+        }
+    }
+
+    fun destroyGroup() = viewModelScope.launch {
+        _ui.update { it.copy(mrBusy = true, mrMessage = null) }
+        try {
+            val st = api.set("netRemote.multiroom.group.destroy", 1)
+            delay(1000)
+            refresh()
+            _ui.update { it.copy(mrBusy = false, mrMessage = "destroy=$st, group state=${it.groupState}") }
+        } catch (e: Exception) {
+            _ui.update { it.copy(mrBusy = false, mrMessage = "Failed: ${e.message}") }
+        }
+    }
+
+    fun setGroupVolume(v: Int) {
+        holdGroupUntil = System.currentTimeMillis() + 2500
+        _ui.update { it.copy(groupVolume = v) }
+        groupVolumeJob?.cancel()
+        groupVolumeJob = viewModelScope.launch {
+            delay(250)
+            try { api.set("netRemote.multiroom.group.masterVolume", v) } catch (e: Exception) {
+                _ui.update { it.copy(connected = false, error = e.message) }
+            }
+        }
+    }
+
     private fun updateArt(uri: String) {
         if (uri == shownArtUri) return
         shownArtUri = uri
@@ -246,7 +328,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (merged != _ui.value.known) { prefs.saveKnown(merged); _ui.update { it.copy(known = merged) } }
         }
         val steps = api.get("netRemote.sys.caps.volumeSteps")?.toIntOrNull() ?: 32
-        val modes = api.list("netRemote.sys.caps.validModes", 20)
+        val modes = api.listFields("netRemote.sys.caps.validModes", 20)
+            .filter { (_, f) -> f["selectable"] != "0" }
+            .map { (key, f) -> Entry(key, f["id"].orEmpty(), f["label"].orEmpty()) }
         val eqs = runCatching { api.list("netRemote.sys.caps.eqPresets", 15) }.getOrDefault(emptyList())
         val presets = runCatching { api.list("netRemote.nav.presets", 20) }
             .getOrDefault(emptyList()).filter { it.label.isNotBlank() }

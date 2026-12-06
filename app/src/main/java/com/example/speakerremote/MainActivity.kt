@@ -52,6 +52,9 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun prettyEq(s: String) =
+    s.removePrefix("EQ_").replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }
+
 private fun fmt(ms: Long): String {
     val t = ms / 1000
     return "%d:%02d".format(t / 60, t % 60)
@@ -207,6 +210,43 @@ fun RemoteScreen(vm: MainViewModel) {
                 }
             }
 
+            s.groupState?.let { gs ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Multiroom", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    when (gs) {
+                                        2 -> "Leading group: ${s.groupName}"
+                                        1 -> "Playing as part of a group"
+                                        else -> "Not grouped"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            FilledTonalButton(onClick = vm::openGroup) { Text("Group") }
+                        }
+                        val gv = s.groupVolume
+                        if (gs == 2 && gv != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("All", Modifier.width(36.dp))
+                                Slider(
+                                    value = gv.toFloat(),
+                                    onValueChange = { vm.setGroupVolume(it.roundToInt()) },
+                                    valueRange = 0f..s.maxVolume.toFloat().coerceAtLeast(1f),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text("$gv", Modifier.width(32.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
             if (s.presets.isNotEmpty()) {
                 Text("Presets", style = MaterialTheme.typography.titleSmall)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -220,7 +260,7 @@ fun RemoteScreen(vm: MainViewModel) {
                 Text("Equalizer", style = MaterialTheme.typography.titleSmall)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(s.eqs) { e ->
-                        FilterChip(selected = e.key == s.eq, onClick = { vm.setEq(e.key) }, label = { Text(e.label.ifBlank { e.id }) })
+                        FilterChip(selected = e.key == s.eq, onClick = { vm.setEq(e.key) }, label = { Text(prettyEq(e.label.ifBlank { e.id })) })
                     }
                 }
             }
@@ -265,6 +305,44 @@ fun RemoteScreen(vm: MainViewModel) {
     }
 
     if (showSettings) SettingsDialog(s, vm) { showSettings = false }
+
+    if (s.mrOpen) {
+        AlertDialog(
+            onDismissRequest = vm::closeGroup,
+            title = { Text("Multiroom") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (s.mrBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    s.mrMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    when (s.groupState) {
+                        1 -> Text("This speaker is a member of a group. Connect to the speaker that leads the group to change it.")
+                        2 -> {
+                            Text("This speaker leads the group. Add another speaker, or dissolve the group.")
+                            OutlinedButton(onClick = vm::destroyGroup) { Text("Dissolve group") }
+                        }
+                        else -> Text("Start a source on this speaker first, then tap the speaker that should play along:")
+                    }
+                    if (s.groupState != 1) {
+                        s.mrDevices.forEach { d ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                    .clickable { vm.groupWith(d) }.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Speaker, null)
+                                Spacer(Modifier.width(12.dp))
+                                Column {
+                                    Text(d.name)
+                                    Text(d.ip, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = vm::closeGroup) { Text("Close") } }
+        )
+    }
 
     if (s.browse) {
         AlertDialog(

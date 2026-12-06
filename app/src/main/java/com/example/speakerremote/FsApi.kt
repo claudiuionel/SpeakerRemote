@@ -78,9 +78,9 @@ class FsApi {
         return v?.replace(Regex("<[^>]+>"), "")?.let(::unescape)?.trim()
     }
 
-    suspend fun set(node: String, value: Any) {
-        call("SET/$node", "&value=${java.net.URLEncoder.encode(value.toString(), "UTF-8")}")
-    }
+    /** Sends a SET and returns the speaker's status (FS_OK when accepted). */
+    suspend fun set(node: String, value: Any): String? =
+        tag(call("SET/$node", "&value=${java.net.URLEncoder.encode(value.toString(), "UTF-8")}"), "status")
 
     suspend fun list(node: String, max: Int): List<Entry> {
         val xml = call("LIST_GET_NEXT/$node/-1", "&maxItems=$max")
